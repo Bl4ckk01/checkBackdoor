@@ -39,6 +39,15 @@ the PC can rewrite them and get those rights at the next scan.
 - **"Disable" and "Undo".** They act only on startup keys, Startup folders, non-Windows tasks
   and services that belong neither to Microsoft nor to the antivirus. As administrator,
   backups are written and read only in `%ProgramData%\CheckBackdoor\backup`.
+- **Folders of the user.** Any program of the user can turn one of its folders into a link
+  to a system folder. So the scan, when it runs as administrator from the app, writes its
+  events and its report only in `%ProgramData%\CheckBackdoor\runs`; and a file that is
+  quarantined or deleted is held open from the check to the action, so nothing above it can
+  be swapped in between. From the command line the report goes where you ask (`-OutputDir`):
+  choose a folder other programs cannot change.
+- **Destructive actions.** Deleting for good is one item at a time, never from "Fix all";
+  for browser extensions only inside a browser profile. The root certificates Windows is
+  signed with are never removed.
 - **Report.** The file names and commands it contains are chosen by whoever wrote the malware:
   they are always shown as text, and a Content-Security-Policy blocks any other script.
 

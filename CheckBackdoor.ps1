@@ -43,6 +43,13 @@
     Writes progress and findings, as they happen, to this file (one JSON line per event,
     format in docs\EVENTS.md). Used by an interface that follows the scan.
 
+.PARAMETER ProtectedOutput
+    When the scan runs as administrator, writes the events and the report into a folder of
+    %ProgramData%\CheckBackdoor\runs that only administrators can write (named after the
+    events file), instead of -EventsFile and -OutputDir. The app uses it and then copies the
+    report into the user's folder: an administrator process must not write into folders
+    that any program of the user can redirect elsewhere. Ignored without administrator rights.
+
 .PARAMETER Quiet
     No console output (and no visible window if it has to restart as administrator).
     Meant to be used with -EventsFile.
@@ -69,6 +76,7 @@ param(
     [int]$VirusTotalMax = 20,
     [string[]]$Skip = @(),
     [string]$EventsFile,
+    [switch]$ProtectedOutput,
     [switch]$Quiet,
     [switch]$NoOpen,
     [switch]$NoElevate,
@@ -120,7 +128,9 @@ if ($missingModules) {
     $msg = "Some CheckBackdoor files are missing: modules\$($missingModules -join '.ps1, modules\').ps1. " +
         "Usually the antivirus quarantined them, because CheckBackdoor reads the same places of the system that malware reads. " +
         "Restore them from quarantine (or download the project again) and add the folder to the antivirus exclusions."
-    if ($EventsFile) {
+    # Not as administrator with -ProtectedOutput: that process never writes into the user's folders
+    $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($EventsFile -and -not ($ProtectedOutput -and $elevated)) {
         $line = [ordered]@{ schema = 'checkbackdoor.events/1'; seq = 1; time = (Get-Date).ToString('o'); pid = $PID; type = 'scan.failed'; data = [ordered]@{ message = $msg } } | ConvertTo-Json -Compress -Depth 4
         [IO.File]::AppendAllText($EventsFile, $line + "`n")
     }
@@ -135,7 +145,14 @@ foreach ($m in $modules) {
 }
 $script:QuietMode = [bool]$Quiet
 if (-not $VirusTotalApiKey -and $VirusTotalKeyFile) { $VirusTotalApiKey = Read-ProtectedSecret -Path $VirusTotalKeyFile }
-if ($EventsFile) {
+# Where the events and the report are written. As administrator with -ProtectedOutput: a
+# folder only administrators can write, readable by the user whose app started the scan
+# (the owner of the events file). Previous scans to compare with are still read from -OutputDir.
+$writeDir = $OutputDir
+if ($EventsFile -and $ProtectedOutput -and $script:IsAdmin) {
+    $writeDir = Initialize-ProtectedRunDir -Name ([IO.Path]::GetFileNameWithoutExtension($EventsFile)) -ReaderSid (Get-FileOwnerSid $EventsFile)
+    $script:EventSink = Join-Path $writeDir 'events.jsonl'
+} elseif ($EventsFile) {
     $dir = Split-Path -Parent $EventsFile
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $script:EventSink = $EventsFile
@@ -226,7 +243,7 @@ $start = Get-Date
 Write-ScanEvent 'scan.started' ([ordered]@{
     version = $Version; mode = $mode; target = $File; computer = $env:COMPUTERNAME; user = "$env:USERDOMAIN\$env:USERNAME"; admin = $script:IsAdmin
     deep = [bool]$Deep; skipped = $Skip; compareTo = $CompareTo; compareLast = [bool]$CompareLast; virusTotal = [bool]$VirusTotalApiKey
-    outputDir = $OutputDir; checks = @($toRun | ForEach-Object { [ordered]@{ id = $_.Id; label = $_.Label } })
+    outputDir = $writeDir; checks = @($toRun | ForEach-Object { [ordered]@{ id = $_.Id; label = $_.Label } })
 })
 if (-not $script:IsAdmin -and $mode -eq 'Scan') { Write-ScanWarning 'You are not an administrator: the results will be incomplete.' }
 # Allowlist rules that were too broad to apply are reported: they may be an attempt to hide results
@@ -263,7 +280,9 @@ function Stop-IfCancelRequested {
     if (-not $EventsFile) { return }
     $flag = "$EventsFile.cancel"
     if (Test-Path -LiteralPath $flag) {
-        Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
+        # The flag is in a folder of the user: as administrator it is only looked at, never
+        # deleted (whoever created it removes it)
+        if (-not $script:IsAdmin) { Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue }
         Write-ScanEvent 'scan.cancelled' ([ordered]@{ durationMs = [int]((Get-Date) - $start).TotalMilliseconds; message = 'Scan cancelled.' })
         Write-Console "`nScan cancelled." Yellow
         exit 3
@@ -306,7 +325,7 @@ $meta = @{
     OS = (Get-CimInstance Win32_OperatingSystem).Caption
 }
 # "check_" for single files: -CompareLast only looks at full scans ("scan_")
-$report = Export-Results -OutputDir $OutputDir -Meta $meta -Prefix $(if ($mode -eq 'File') { 'check' } else { 'scan' })
+$report = Export-Results -OutputDir $writeDir -Meta $meta -Prefix $(if ($mode -eq 'File') { 'check' } else { 'scan' })
 
 $counts = $script:Findings | Group-Object Severity -AsHashTable -AsString
 $n = { param($s) if ($counts -and $counts[$s]) { $counts[$s].Count } else { 0 } }

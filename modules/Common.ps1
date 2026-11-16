@@ -9,6 +9,89 @@ $script:IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.Wind
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # ---------------------------------------------------------------------------
+# Folders only administrators can write.
+# An administrator process must not write, delete or restore from folders of the user
+# profile: any program of the user can turn such a folder into a link, and the write or the
+# deletion then lands on a file of its choice, with administrator rights. What is produced
+# or trusted as administrator therefore lives under %ProgramData%\CheckBackdoor.
+# ---------------------------------------------------------------------------
+
+$script:AdminsSid = 'S-1-5-32-544'
+$script:SystemSid = 'S-1-5-18'
+$script:UsersSid = 'S-1-5-32-545'
+$script:ProtectedDataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'CheckBackdoor'
+
+function Test-ReparsePoint {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    return [bool]($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
+}
+
+# Not Set-Acl: it also writes the audit part (SACL), which needs an extra privilege and
+# fails even for an administrator. The .NET method writes only what changed.
+function Set-ItemSecurity {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Acl)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.PSObject.Methods['SetAccessControl']) { $item.SetAccessControl($Acl) }
+    else { [IO.FileSystemAclExtensions]::SetAccessControl($item, $Acl) }
+}
+
+# Creates a folder, or takes back one that exists, so that only administrators and SYSTEM
+# can write it; -Readers can read it. ProgramData lets anyone create folders, so owner and
+# permissions are set every time, even on a folder that was already there. With -MustBeNew
+# a folder that already exists is refused: nobody else must have prepared it.
+function Protect-AdminFolder {
+    param([Parameter(Mandatory)][string]$Path, [string[]]$Readers = @($script:UsersSid), [switch]$ThisFolderOnly, [switch]$MustBeNew)
+    if (Test-Path -LiteralPath $Path) {
+        if ($MustBeNew) { throw "The folder $Path already exists: it was not created by this scan. Delete it as administrator and try again." }
+    } else { New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop | Out-Null }
+    if (Test-ReparsePoint $Path) { throw "The protected folder is a link to another folder: $Path. Delete it as administrator and try again." }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier($script:AdminsSid)))
+    $acl.SetAccessRuleProtection($true, $false)
+    $inherit = 'ContainerInherit, ObjectInherit'
+    foreach ($sid in $script:AdminsSid, $script:SystemSid) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)), 'FullControl', $inherit, 'None', 'Allow')))
+    }
+    foreach ($sid in @($Readers | Where-Object { $_ })) {
+        $flags = if ($ThisFolderOnly) { 'None' } else { $inherit }
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)), 'ReadAndExecute', $flags, 'None', 'Allow')))
+    }
+    Set-ItemSecurity -Path $Path -Acl $acl
+}
+
+# Folder of one scan run as administrator: its events and its report. -Name comes from the
+# events file the app created; -ReaderSid is the user who may read the results (the app
+# then copies the report into the user's own folder). Runs older than two days are removed.
+function Initialize-ProtectedRunDir {
+    param([Parameter(Mandatory)][string]$Name, [string]$ReaderSid)
+    if ($Name -notmatch '^[\w\-]{1,80}$') { throw 'Invalid name for the scan folder.' }
+    $runs = Join-Path $script:ProtectedDataDir 'runs'
+    Protect-AdminFolder -Path $script:ProtectedDataDir
+    # Users can pass through "runs" to reach their own scan, but each scan has its own readers
+    Protect-AdminFolder -Path $runs -ThisFolderOnly
+    foreach ($old in Get-ChildItem -LiteralPath $runs -Directory -Force -ErrorAction SilentlyContinue) {
+        if ($old.LastWriteTime -gt (Get-Date).AddDays(-2) -or ($old.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        # Only the files of a run, one level, never following anything: a folder someone else
+        # left here before "runs" was protected is not emptied
+        try {
+            foreach ($f in $old.GetFiles()) { $f.Delete() }
+            $old.Delete($false)
+        } catch { }
+    }
+    $dir = Join-Path $runs $Name
+    $readers = @(); if ($ReaderSid -match '^S-1-5-21-[\d\-]+$') { $readers = @($ReaderSid) }
+    Protect-AdminFolder -Path $dir -Readers $readers -MustBeNew
+    return $dir
+}
+
+# SID of the owner of a file (the user whose app created it), or $null
+function Get-FileOwnerSid {
+    param([string]$Path)
+    try { return (Get-Acl -LiteralPath $Path -ErrorAction Stop).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { return $null }
+}
+
+# ---------------------------------------------------------------------------
 # Events for whoever follows the scan live (the desktop app).
 # Format described in docs/EVENTS.md: one JSON line per event, appended.
 # ---------------------------------------------------------------------------

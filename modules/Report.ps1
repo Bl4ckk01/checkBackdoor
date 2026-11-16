@@ -9,7 +9,7 @@ $script:RemedyLabels = @{
     QuarantineFile = 'Quarantine'; Process = 'End process'; DefenderExclusion = 'Remove exclusion'
     Account = 'Disable account'; RootCertificate = 'Remove certificate'; BrowserExtension = 'Remove extension'
 }
-# Kinds that can also be deleted for good ("Delete", and "Fix all")
+# Kinds that can also be deleted for good ("Delete": one item at a time, never from "Fix all")
 $script:DeletableKinds = @('File', 'QuarantineFile', 'BrowserExtension')
 
 # Applies the allowlist to findings already collected. During a scan the list is
@@ -543,7 +543,7 @@ function New-HtmlReport {
     $fixable = @($Findings | Where-Object { $_.Remedy -and $_.Severity -in 'High', 'Medium' }).Count
     $fixAll = ''
     if ($fixable) {
-        $fixAll = "<span class=""acts acts-all"" data-id=""all""><span class=""act-done"" role=""status""></span><button type=""button"" class=""act act-danger"" data-act=""fixAll"" title=""Disables the items at high or medium risk and deletes the suspicious files and extensions. CheckBackdoor can be wrong: check them first."">Fix all (<span data-fix-count>$fixable</span>)</button></span>"
+        $fixAll = "<span class=""acts acts-all"" data-id=""all""><span class=""act-done"" role=""status""></span><button type=""button"" class=""act act-danger"" data-act=""fixAll"" title=""Disables the items at high or medium risk and moves the suspicious files and extensions to quarantine. Nothing is deleted. CheckBackdoor can be wrong: check them first."">Fix all (<span data-fix-count>$fixable</span>)</button></span>"
     }
     if ($Meta.Files -or $fixAll) {
         $files = if ($Meta.Files) { "<a class=""btn"" href=""$(& $e $Meta.Files.Json)"">$($script:Icons.File)JSON data</a><a class=""btn"" href=""$(& $e $Meta.Files.Csv)"">$($script:Icons.File)CSV table</a>" } else { '' }

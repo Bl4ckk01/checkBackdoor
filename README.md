@@ -5,7 +5,7 @@ made for people who downloaded executables, cracks or games from unofficial sour
 
 - **Read-only scan**: the scan does not change, delete or quarantine anything. The app fixes
   an item only if you ask: almost always with a backup and an Undo button, and it deletes a
-  file only when you choose "Delete" or "Fix all", after a warning.
+  file only when you choose "Delete" on that item, after a warning.
 - **The script needs no installation**: it uses PowerShell 5.1, already present in every
   Windows 10/11.
 - **No data sent** to the internet (except hashes, and only if you turn on VirusTotal).
@@ -77,7 +77,7 @@ In `app\` there is the Windows app. It offers:
     a warning;
 - **Fix all**, at the top right of the results: it fixes every high and medium-risk item with
   an action in one go, with a single Windows prompt. Its number goes down as you fix items one
-  by one. Suspicious files are deleted, everything else is
+  by one. Suspicious files and extensions go to quarantine, everything else is
   disabled. CheckBackdoor can be wrong (false positives), so it asks for confirmation with the
   full list and a clear warning first;
 - the **Backup** page, in the bar only while something is in quarantine: the files and

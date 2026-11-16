@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace CheckBackdoor.App;
 
@@ -8,6 +9,9 @@ namespace CheckBackdoor.App;
 /// Starts the PowerShell engine and follows its event file (docs/EVENTS.md).
 /// The engine can restart itself as administrator in a new process: that is why events
 /// are read from a file and the pid given by the latest event is watched.
+/// The administrator process writes nothing in the user's folders (-ProtectedOutput): its
+/// events and its report are in a folder only administrators can write, so two event files
+/// are followed and, at the end, the report is copied into the user's report folder.
 /// </summary>
 public sealed class ScanRunner : IDisposable
 {
@@ -19,6 +23,11 @@ public sealed class ScanRunner : IDisposable
 
     public bool IsRunning { get; private set; }
     public string? EventsPath { get; private set; }
+
+    /// <summary>Events of the administrator process: %ProgramData%\CheckBackdoor\runs\&lt;scan&gt;\events.jsonl.</summary>
+    public string? ProtectedEventsPath { get; private set; }
+
+    string? _outputDir;
 
     readonly CancellationTokenSource _stop = new();
     Process? _process;
@@ -35,6 +44,8 @@ public sealed class ScanRunner : IDisposable
         Directory.CreateDirectory(runsDir);
         EventsPath = Path.Combine(runsDir, $"scan-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}.jsonl");
         File.WriteAllText(EventsPath, "");
+        ProtectedEventsPath = Path.Combine(AppPaths.ProtectedRunsDir, Path.GetFileNameWithoutExtension(EventsPath), "events.jsonl");
+        _outputDir = outputDir;
 
         var psi = new ProcessStartInfo(AppPaths.PowerShellExe)
         {
@@ -43,7 +54,7 @@ public sealed class ScanRunner : IDisposable
             WorkingDirectory = Path.GetDirectoryName(engineScript)!,
         };
         foreach (var a in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", engineScript,
-                                  "-NoOpen", "-Quiet", "-OutputDir", outputDir, "-EventsFile", EventsPath })
+                                  "-NoOpen", "-Quiet", "-ProtectedOutput", "-OutputDir", outputDir, "-EventsFile", EventsPath })
             psi.ArgumentList.Add(a);
         foreach (var a in extraArgs ?? []) psi.ArgumentList.Add(a);
 
@@ -64,34 +75,26 @@ public sealed class ScanRunner : IDisposable
         bool elevating = false;
         bool sawDead = false;
         DateTime elevatingSince = default;
-        var pending = new StringBuilder();
-        var buffer = new char[16 * 1024];
 
         try
         {
-            using var fs = new FileStream(EventsPath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(fs, new UTF8Encoding(false));
+            // The file this app created, then the one of the administrator process (it appears
+            // only if the scan was elevated)
+            using var own = new Tail(EventsPath!);
+            using var elevated = new Tail(ProtectedEventsPath!);
             while (!ct.IsCancellationRequested)
             {
-                int read;
-                while ((read = await reader.ReadAsync(buffer, ct)) > 0) pending.Append(buffer, 0, read);
-
-                // Complete lines only: the last one without "\n" may still be being written
-                string text = pending.ToString();
-                int last = text.LastIndexOf('\n');
-                if (last >= 0)
+                var lines = await own.ReadLinesAsync(ct);
+                lines.AddRange(await elevated.ReadLinesAsync(ct));
+                foreach (var raw in lines)
                 {
-                    pending.Remove(0, last + 1);
-                    foreach (var line in text[..last].Split('\n'))
-                    {
-                        var trimmed = line.Trim();
-                        if (trimmed.Length == 0) continue;
-                        var (type, pid) = Peek(trimmed);
-                        if (pid is int p && p != watchedPid) { watchedPid = p; elevating = false; }
-                        if (type == "scan.elevating") { elevating = true; elevatingSince = DateTime.UtcNow; }
-                        EventReceived?.Invoke(trimmed);
-                        if (type is "scan.completed" or "scan.failed" or "scan.cancelled") { Finish(); return; }
-                    }
+                    var line = raw;
+                    var (type, pid) = Peek(line);
+                    if (pid is int p && p != watchedPid) { watchedPid = p; elevating = false; }
+                    if (type == "scan.elevating") { elevating = true; elevatingSince = DateTime.UtcNow; }
+                    if (type == "scan.completed") line = AdoptReport(line);
+                    EventReceived?.Invoke(line);
+                    if (type is "scan.completed" or "scan.failed" or "scan.cancelled") { Finish(); return; }
                 }
 
                 if (!IsAlive(watchedPid))
@@ -115,6 +118,72 @@ public sealed class ScanRunner : IDisposable
             Finish();
             Aborted?.Invoke("Error reading the scan progress: " + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// The report of an administrator scan is in its protected folder: it is copied, with the
+    /// rights of this app, into the report folder, and the event is rewritten to point there.
+    /// </summary>
+    string AdoptReport(string line)
+    {
+        try
+        {
+            var evt = JsonNode.Parse(line);
+            if (evt?["data"]?["report"] is not JsonObject report || _outputDir is null || ProtectedEventsPath is null) return line;
+            var runDir = Path.GetDirectoryName(ProtectedEventsPath)!;
+            bool changed = false;
+            foreach (var key in new[] { "html", "json", "csv" })
+            {
+                if ((string?)report[key] is not string src || !AppPaths.IsInside(src, runDir) || !File.Exists(src)) continue;
+                Directory.CreateDirectory(_outputDir);
+                var dest = Path.Combine(_outputDir, Path.GetFileName(src));
+                File.Copy(src, dest, overwrite: true);
+                report[key] = dest;
+                changed = true;
+            }
+            return changed ? evt!.ToJsonString() : line;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return line; }
+    }
+
+    /// <summary>Reads the complete lines appended to a file that may not exist yet.</summary>
+    sealed class Tail(string path) : IDisposable
+    {
+        FileStream? _fs;
+        StreamReader? _reader;
+        readonly StringBuilder _pending = new();
+        readonly char[] _buffer = new char[16 * 1024];
+
+        public async Task<List<string>> ReadLinesAsync(CancellationToken ct)
+        {
+            var lines = new List<string>();
+            if (_reader is null)
+            {
+                if (!File.Exists(path)) return lines;
+                try
+                {
+                    _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    _reader = new StreamReader(_fs, new UTF8Encoding(false));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return lines; }
+            }
+            int read;
+            while ((read = await _reader.ReadAsync(_buffer, ct)) > 0) _pending.Append(_buffer, 0, read);
+
+            // Complete lines only: the last one without "\n" may still be being written
+            string text = _pending.ToString();
+            int last = text.LastIndexOf('\n');
+            if (last < 0) return lines;
+            _pending.Remove(0, last + 1);
+            foreach (var line in text[..last].Split('\n'))
+            {
+                var trimmed = line.Trim();
+                if (trimmed.Length > 0) lines.Add(trimmed);
+            }
+            return lines;
+        }
+
+        public void Dispose() { _reader?.Dispose(); _fs?.Dispose(); }
     }
 
     static (string? type, int? pid) Peek(string line)

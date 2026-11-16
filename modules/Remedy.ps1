@@ -28,13 +28,15 @@ $script:ThumbprintPattern = '^[0-9A-Fa-f]{40}$'
 $script:UserSidPattern = '^S-1-5-21-\d+-\d+-\d+-\d+$'
 # Browser extensions: the browser process that must be closed first
 $script:BrowserProcessPattern = '^(chrome|msedge|brave|opera|vivaldi|browser|firefox)$'
+# Where a browser itself installs extensions: <profile>\Extensions\<32-letter id>, or a Firefox
+# .xpi. Only these can be deleted for good; an extension loaded from any other folder can only
+# be moved away (undoable), because "a folder with a manifest.json" describes many programs.
+$script:ExtensionStorePattern = '(?i)^[A-Z]:\\Users\\[^\\]+\\AppData\\(Local|Roaming)\\.+\\(Extensions\\[a-p]{32}|extensions\\[^\\]+\.xpi)$'
 # Defender exclusion kinds and the Add/Remove-MpPreference parameter of each
 $script:ExclusionParams = @{ Path = 'ExclusionPath'; Process = 'ExclusionProcess'; Extension = 'ExclusionExtension'; IpAddress = 'ExclusionIpAddress' }
 
-$script:AdminsSid = 'S-1-5-32-544'
-$script:SystemSid = 'S-1-5-18'
-$script:UsersSid = 'S-1-5-32-545'
-$script:ProtectedBackupDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'CheckBackdoor\backup'
+# The SIDs, Test-ReparsePoint, Set-ItemSecurity and Protect-AdminFolder are in Common.ps1
+$script:ProtectedBackupDir = Join-Path $script:ProtectedDataDir 'backup'
 
 function Initialize-HkuDrive {
     if (-not (Get-PSDrive -Name HKU -ErrorAction SilentlyContinue)) {
@@ -50,12 +52,6 @@ function Test-PathInside {
     return $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
 }
 
-function Test-ReparsePoint {
-    param([string]$Path)
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    return [bool]($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
-}
-
 # Removes the explicit permissions of a file or folder, leaving only those inherited from
 # its parent folder; with -Owner it also changes the owner.
 function Reset-ItemAcl {
@@ -66,33 +62,13 @@ function Reset-ItemAcl {
     Set-ItemSecurity -Path $Path -Acl $acl
 }
 
-# Not Set-Acl: it also writes the audit part (SACL), which needs an extra privilege and
-# fails even for an administrator. The .NET method writes only what changed.
-function Set-ItemSecurity {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Acl)
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    if ($item.PSObject.Methods['SetAccessControl']) { $item.SetAccessControl($Acl) }
-    else { [IO.FileSystemAclExtensions]::SetAccessControl($item, $Acl) }
-}
-
 # Folder for backups made as administrator: only administrators and SYSTEM can write it.
 # ProgramData lets anyone create folders, so the permissions are set every time (even on a
 # folder that already existed) and its content is not trusted: see Test-TrustedBackupFile.
 function Initialize-ProtectedBackupDir {
     $dir = $script:ProtectedBackupDir
-    $parent = Split-Path -Parent $dir
-    foreach ($d in $parent, $dir) {
-        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force -ErrorAction Stop | Out-Null }
-        if (Test-ReparsePoint $d) { throw "The protected backup folder is a link to another folder: $d. Delete it and try again." }
-        $acl = New-Object Security.AccessControl.DirectorySecurity
-        $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier($script:AdminsSid)))
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($rule in @(@($script:AdminsSid, 'FullControl'), @($script:SystemSid, 'FullControl'), @($script:UsersSid, 'ReadAndExecute'))) {
-            $sid = New-Object Security.Principal.SecurityIdentifier($rule[0])
-            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, $rule[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
-        }
-        Set-ItemSecurity -Path $d -Acl $acl
-    }
+    Protect-AdminFolder -Path (Split-Path -Parent $dir)
+    Protect-AdminFolder -Path $dir
     return $dir
 }
 
@@ -209,6 +185,9 @@ function Test-RemedyAllowed {
             if ("$($Remedy.Store)" -eq 'User') {
                 if ("$($Remedy.Sid)" -notmatch $script:UserSidPattern) { return 'Invalid user.' }
             } elseif ("$($Remedy.Store)" -ne 'Machine') { return 'Unknown certificate store.' }
+            elseif ((Get-WindowsRootThumbprints) -contains "$($Remedy.Thumbprint)".ToUpperInvariant()) {
+                return 'This is one of the root certificates Windows itself is signed with: removing it would break Windows Update and the signature checks.'
+            }
             return $null
         }
     }
@@ -266,14 +245,48 @@ function Assert-ExtensionPresent {
 }
 
 # True when the file, or one of the folders above it, is a link (junction or symbolic link)
+# With -StopAt the folders above that one are not looked at (the caller checked it).
 function Test-PathThroughLink {
-    param([string]$Path)
+    param([string]$Path, [string]$StopAt)
     $p = $Path
-    while ($p -and $p.Length -gt 3) {
+    $min = if ($StopAt) { $StopAt.TrimEnd('\').Length } else { 3 }
+    while ($p -and $p.Length -gt $min) {
         if (Test-ReparsePoint $p) { return $true }
         $p = Split-Path -Parent $p
     }
     return $false
+}
+
+# Opens a file so that nothing can be swapped under it, and returns the open stream (the
+# caller closes it). Checking the path and then acting on it leaves a gap: in between, a
+# program of the user can turn one of the folders into a link to a system folder, and the
+# action, running as administrator, would then hit a file there. While this stream is open
+# Windows refuses to rename or replace the file and every folder above it, so the check
+# made after opening still holds when the file is moved or deleted. The file can be moved
+# or deleted through its path while the stream is open (FileShare.Delete).
+function Open-LockedFile {
+    param([Parameter(Mandatory)][string]$Path, [string]$StopAt)
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+    try {
+        if (Test-PathThroughLink $Path -StopAt $StopAt) { throw 'The path goes through a link to another folder: for safety it is not touched.' }
+    } catch { $fs.Dispose(); throw }
+    return $fs
+}
+
+function Get-StreamSha256 {
+    param([Parameter(Mandatory)][IO.Stream]$Stream)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $Stream.Position = 0; return (($sha.ComputeHash($Stream) | ForEach-Object { $_.ToString('X2') }) -join '') } finally { $sha.Dispose() }
+}
+
+# Deletes one file while holding it open: see Open-LockedFile
+function Remove-LockedFile {
+    param([Parameter(Mandatory)][string]$Path, [string]$StopAt)
+    $fs = Open-LockedFile -Path $Path -StopAt $StopAt
+    try {
+        [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal)
+        [IO.File]::Delete($Path)
+    } finally { $fs.Dispose() }
 }
 
 # Why the program must not be touched (Windows or the installed antivirus), or $null
@@ -283,6 +296,32 @@ function Test-ProtectedProgram {
     $av = Get-OwningAntivirus $Path
     if ($av) { return "It belongs to the installed antivirus ($av)." }
     return $null
+}
+
+# Thumbprints of the root certificates Windows itself depends on: the roots that the
+# signatures of a few Windows system files lead to. Read from this PC rather than written
+# here as a list, so they follow Windows updates; a root added by an attacker is never one
+# of them, because it does not sign those files. Removing one of these would break Windows
+# Update, Defender and the signature checks, and a fake finding could ask for exactly that.
+$script:WindowsRoots = $null
+function Get-WindowsRootThumbprints {
+    if ($null -ne $script:WindowsRoots) { return $script:WindowsRoots }
+    $found = @{}
+    $sys = [Environment]::GetFolderPath('System')
+    foreach ($f in "$sys\ntoskrnl.exe", "$sys\kernel32.dll", "$sys\ntdll.dll", "$sys\WindowsPowerShell\v1.0\powershell.exe", "$sys\services.exe", "$env:SystemRoot\explorer.exe") {
+        try {
+            $sig = Get-AuthenticodeSignature -LiteralPath $f -ErrorAction Stop
+            if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { continue }
+            $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
+            $chain.ChainPolicy.RevocationMode = 'NoCheck'
+            [void]$chain.Build($sig.SignerCertificate)
+            if ($chain.ChainElements.Count -lt 2) { continue }
+            $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+            if ($root.Subject -eq $root.Issuer) { $found[$root.Thumbprint.ToUpperInvariant()] = $true }
+        } catch { }
+    }
+    $script:WindowsRoots = @($found.Keys)
+    return $script:WindowsRoots
 }
 
 # Thumbprints of the root certificates of the machine (all physical stores: also those
@@ -322,16 +361,18 @@ function Stop-RemedyProcess {
 # Deletes a file or a folder with everything in it. A link inside (junction, symbolic link)
 # is removed as a link and never followed: it could lead to any other folder of the disk.
 function Remove-Tree {
-    param([string]$Path)
+    param([string]$Path, [string]$Root)
+    # The top of the tree was checked by the caller: links are looked for from there down
+    if (-not $Root) { $Root = $Path }
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     $isLink = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
     if (-not $item.PSIsContainer) {
-        $item.Attributes = 'Normal'
-        $item.Delete()
+        # A file that is itself a link is removed as a link, without opening what it points to
+        if ($isLink) { $item.Delete() } else { Remove-LockedFile -Path $Path -StopAt $Root }
         return
     }
     if (-not $isLink) {
-        foreach ($child in $item.GetFileSystemInfos()) { Remove-Tree $child.FullName }
+        foreach ($child in $item.GetFileSystemInfos()) { Remove-Tree $child.FullName $Root }
     }
     $item.Attributes = 'Directory'
     # On a link, Delete() without "recursive" removes only the link
@@ -364,10 +405,15 @@ function Remove-RemedyFile {
     param($Remedy)
     $path = "$($Remedy.Path)"
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'The file no longer exists.' }
-    if ($Remedy.Sha256 -and (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne "$($Remedy.Sha256)".ToUpperInvariant()) {
-        throw 'The file changed after the scan: it was not deleted. Run a new scan.'
-    }
-    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+    # Held open from the check to the deletion: what is hashed is what gets deleted
+    $fs = Open-LockedFile -Path $path
+    try {
+        if ($Remedy.Sha256 -and (Get-StreamSha256 $fs) -ne "$($Remedy.Sha256)".ToUpperInvariant()) {
+            throw 'The file changed after the scan: it was not deleted. Run a new scan.'
+        }
+        [IO.File]::SetAttributes($path, [IO.FileAttributes]::Normal)
+        [IO.File]::Delete($path)
+    } finally { $fs.Dispose() }
 }
 
 # Why the path is not a file in a Startup folder, or $null
@@ -401,7 +447,11 @@ function Invoke-RemedyDisable {
     # Actions that leave nothing to undo: no backup
     if ("$($Request.Mode)" -eq 'Delete') {
         if ("$($r.Kind)" -eq 'BrowserExtension') {
+            if ("$($r.Path)".TrimEnd('\') -notmatch $script:ExtensionStorePattern) {
+                throw 'Only an extension installed in the browser profile can be deleted for good. This one is loaded from another folder: use "Remove extension", which moves it away and can be undone.'
+            }
             Assert-ExtensionPresent $r
+            if (Test-PathThroughLink "$($r.Path)".TrimEnd('\')) { throw 'The path goes through a link to another folder: for safety it is not touched.' }
             Remove-Tree "$($r.Path)".TrimEnd('\')
             return [pscustomobject]@{ BackupFile = $null; Backup = [ordered]@{ Title = "$($Request.Title)" }; Message = 'Extension deleted.' }
         }
@@ -439,16 +489,20 @@ function Invoke-RemedyDisable {
         { $_ -in 'File', 'QuarantineFile' } {
             if (-not (Test-Path -LiteralPath $r.Path -PathType Leaf)) { throw 'The file no longer exists.' }
             $dest = Join-Path $BackupDir "$id.file"
-            # Undo uses the hash to put back only that file
-            $hash = (Get-FileHash -LiteralPath $r.Path -Algorithm SHA256 -ErrorAction Stop).Hash
-            if ($r.Sha256 -and $hash -ne "$($r.Sha256)".ToUpperInvariant()) { throw 'The file changed after the scan: it was not moved. Run a new scan.' }
-            $backup.Before = [ordered]@{ MovedTo = $dest; Sha256 = $hash }
-            Save-Backup $backup $file
+            # Held open from the check to the move: the file that is hashed is the file that is moved
+            $fs = Open-LockedFile -Path $r.Path
             try {
-                Move-Item -LiteralPath $r.Path -Destination $dest -ErrorAction Stop
-                # A moved file keeps its permissions: in the protected folder it must get the folder's
-                if ($script:IsAdmin) { Reset-ItemAcl -Path $dest -Owner $script:AdminsSid }
-            } catch { Remove-Item -LiteralPath $file -Force; throw }
+                # Undo uses the hash to put back only that file
+                $hash = Get-StreamSha256 $fs
+                if ($r.Sha256 -and $hash -ne "$($r.Sha256)".ToUpperInvariant()) { throw 'The file changed after the scan: it was not moved. Run a new scan.' }
+                $backup.Before = [ordered]@{ MovedTo = $dest; Sha256 = $hash }
+                Save-Backup $backup $file
+                try {
+                    Move-Item -LiteralPath $r.Path -Destination $dest -ErrorAction Stop
+                    # A moved file keeps its permissions: in the protected folder it must get the folder's
+                    if ($script:IsAdmin) { Reset-ItemAcl -Path $dest -Owner $script:AdminsSid }
+                } catch { Remove-Item -LiteralPath $file -Force; throw }
+            } finally { $fs.Dispose() }
         }
         'ScheduledTask' {
             $t = Get-ScheduledTask -TaskPath $r.Path -TaskName $r.Name -ErrorAction Stop
@@ -473,6 +527,7 @@ function Invoke-RemedyDisable {
             $backup.Before = [ordered]@{ MovedTo = $dest }
             Save-Backup $backup $file
             try {
+                if (Test-PathThroughLink "$($r.Path)".TrimEnd('\')) { throw 'The path goes through a link to another folder: for safety it is not touched.' }
                 Move-Item -LiteralPath "$($r.Path)".TrimEnd('\') -Destination $dest -ErrorAction Stop
                 if ($script:IsAdmin) { Reset-ItemAcl -Path $dest -Owner $script:AdminsSid }
             } catch { Remove-Item -LiteralPath $file -Force; throw }

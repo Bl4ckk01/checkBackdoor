@@ -327,8 +327,10 @@ public partial class MainWindow : Window
         }
     }
 
-    // "Fix all": the high and medium-risk items with an action, all at once. Files are deleted,
-    // everything else disabled. One confirmation, with a clear warning, and one Windows prompt.
+    // "Fix all": the high and medium-risk items with an action, all at once. Files and
+    // extensions go to quarantine, everything else is disabled: nothing is deleted, because a
+    // batch built on heuristics will hit false positives and every one must be undoable.
+    // One confirmation, with a clear warning, and one Windows prompt.
     async Task FixAllAsync(string report)
     {
         void Reply(string id, string action, string text, bool done) =>
@@ -340,15 +342,15 @@ public partial class MainWindow : Window
 
         static bool IsFile(JsonObject f) => f["Remedy"] is JsonObject r && IsDeletable(r);
         var files = items.Count(IsFile);
-        var lines = items.Take(12).Select(f => $"- {(IsFile(f) ? "delete" : Describe((JsonObject)f["Remedy"]!).Verb.ToLowerInvariant())}: {(string?)f["Title"]}");
+        var lines = items.Take(12).Select(f => $"- {Describe((JsonObject)f["Remedy"]!).Verb.ToLowerInvariant()}: {(string?)f["Title"]}");
         var more = items.Count > 12 ? $"\n...and {items.Count - 12} more." : "";
         var browsers = items.Select(f => (string?)f["Remedy"]?["Browser"]).Where(b => b is not null).Distinct().ToList();
         var text = $"Fix all {items.Count} items?\n\n" +
-            (files > 0 ? $"- {files} suspicious {(files == 1 ? "file or extension" : "files and extensions")} will be DELETED for good (no Undo);\n" : "") +
+            (files > 0 ? $"- {files} suspicious {(files == 1 ? "file or extension" : "files and extensions")} will be moved to quarantine (Restore them from the Backup page);\n" : "") +
             (browsers.Count > 0 ? $"- close {string.Join(", ", browsers)} first, or their extensions will not be removed;\n" : "") +
-            "- everything else will be disabled, removed or ended (most of it can be undone from the settings).\n\n" +
-            "WARNING: this is not safe. CheckBackdoor can be wrong: some of these items may be legitimate programs " +
-            "(false positives), and deleting or disabling them can break programs or parts of Windows. Read the list first, " +
+            "- everything else will be disabled, removed or ended (undo it from the settings; only an ended process cannot be undone).\n\n" +
+            "WARNING: CheckBackdoor can be wrong: some of these items may be legitimate programs " +
+            "(false positives), and moving or disabling them can break programs or parts of Windows until you undo it. Read the list first, " +
             "and if you are not sure, fix the items one by one.\n\n" +
             string.Join("\n", lines) + more + "\n\nWindows will ask for administrator rights.";
         if (MessageBox.Show(this, text, "CheckBackdoor", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
@@ -357,9 +359,8 @@ public partial class MainWindow : Window
         var requests = new JsonArray();
         foreach (var f in items)
         {
-            var req = new JsonObject { ["FindingId"] = (string?)f["Id"], ["Title"] = (string?)f["Title"], ["Remedy"] = f["Remedy"]!.DeepClone() };
-            if (IsFile(f)) req["Mode"] = "Delete";
-            requests.Add(req);
+            // No "Mode": "Delete" here: deleting for good is only ever one item at a time
+            requests.Add(new JsonObject { ["FindingId"] = (string?)f["Id"], ["Title"] = (string?)f["Title"], ["Remedy"] = f["Remedy"]!.DeepClone() });
         }
         var r = await ActionRunner.DisableAsync(requests, true);
         var ok = r["ok"]?.GetValue<bool>() == true;
@@ -369,8 +370,7 @@ public partial class MainWindow : Window
                 var itemId = (string?)it["findingId"] ?? "";
                 var itemOk = it["ok"]?.GetValue<bool>() == true;
                 if (itemOk) done.Add(itemId);
-                var file = items.FirstOrDefault(x => string.Equals((string?)x["Id"], itemId, StringComparison.OrdinalIgnoreCase)) is { } src && IsFile(src);
-                Reply(itemId, file ? "delete" : "disable", itemOk ? (string?)it["message"] ?? "Done." : "Not done: " + (string?)it["message"], itemOk);
+                Reply(itemId, "disable", itemOk ? (string?)it["message"] ?? "Done." : "Not done: " + (string?)it["message"], itemOk);
             }
         Reply("all", "fixAll", (string?)r["message"] ?? "", ok);
         Post(Notice(ok ? $"{(string?)r["message"]} Check the results of each item in the list." : "Nothing was fixed: " + (string?)r["message"], ok));

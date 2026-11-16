@@ -255,6 +255,39 @@ Describe 'Suspicious files: quarantine and delete' {
     }
 }
 
+Describe 'Files held open while they are moved or deleted' {
+    It 'does not let a folder above the file be replaced while the file is open' {
+        $dir = Join-Path $TestDrive 'lock\sub'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $f = Join-Path $dir 'a.exe'
+        Set-Content -LiteralPath $f -Value 'x'
+        $fs = Open-LockedFile -Path $f
+        try {
+            { Rename-Item -LiteralPath $dir -NewName 'moved-away' -ErrorAction Stop } | Should -Throw
+            { Rename-Item -LiteralPath (Join-Path $TestDrive 'lock') -NewName 'lock-away' -ErrorAction Stop } | Should -Throw
+            Test-Path -LiteralPath $f | Should -BeTrue
+        } finally { $fs.Dispose() }
+        Rename-Item -LiteralPath $dir -NewName 'moved-away' -ErrorAction Stop
+    }
+    It 'refuses a file reached through a link' {
+        $real = Join-Path $TestDrive 'lockreal'
+        New-Item -ItemType Directory -Path $real -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $real 'a.exe') -Value 'x'
+        $link = Join-Path $TestDrive 'locklink'
+        New-Item -ItemType Junction -Path $link -Target $real | Out-Null
+        { Open-LockedFile -Path (Join-Path $link 'a.exe') } | Should -Throw '*link*'
+        # The refused file is not left open
+        Remove-Item -LiteralPath (Join-Path $real 'a.exe') -Force -ErrorAction Stop
+    }
+    It 'deletes a read-only file' {
+        $f = Join-Path $TestDrive 'lock-ro.exe'
+        Set-Content -LiteralPath $f -Value 'x'
+        Set-ItemProperty -LiteralPath $f -Name IsReadOnly -Value $true
+        Remove-LockedFile -Path $f
+        Test-Path -LiteralPath $f | Should -BeFalse
+    }
+}
+
 Describe 'Browser extensions' {
     BeforeAll {
         function New-TestExtension([string]$Name) {
@@ -265,6 +298,25 @@ Describe 'Browser extensions' {
         }
         function New-ExtRequest([string]$Dir) { New-Request @{ Kind = 'BrowserExtension'; Path = $Dir; Browser = 'Vivaldi'; Exe = 'vivaldi'; Id = 'abc' } }
         Mock Get-Process { $null } -ParameterFilter { $Name -eq 'vivaldi' }
+        # Deleting for good is only for extensions in a browser profile: in the tests, TestDrive\ext
+        $script:DefaultExtensionStore = $script:ExtensionStorePattern
+        $script:ExtensionStorePattern = '(?i)^' + [regex]::Escape((Join-Path $TestDrive 'ext')) + '\\[^\\]+$'
+    }
+    AfterAll { $script:ExtensionStorePattern = $script:DefaultExtensionStore }
+    It 'deletes for good only an extension installed in a browser profile' {
+        $script:DefaultExtensionStore | Should -Not -BeNullOrEmpty
+        'C:\Users\someone\AppData\Local\Google\Chrome\User Data\Default\Extensions\abcdefghijklmnopabcdefghijklmnop' | Should -Match $script:DefaultExtensionStore
+        'C:\Users\someone\AppData\Roaming\Mozilla\Firefox\Profiles\x.default\extensions\addon@example.xpi' | Should -Match $script:DefaultExtensionStore
+        'D:\Projects\my-app' | Should -Not -Match $script:DefaultExtensionStore
+        'C:\ProgramData\Vendor\app' | Should -Not -Match $script:DefaultExtensionStore
+
+        $elsewhere = Join-Path $TestDrive 'unpacked\thing'
+        New-Item -ItemType Directory -Path $elsewhere -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $elsewhere 'manifest.json') -Value '{ "name": "Test" }'
+        $req = New-ExtRequest $elsewhere
+        $req | Add-Member -NotePropertyName Mode -NotePropertyValue 'Delete'
+        { Invoke-RemedyDisable -Request $req -BackupDir $script:Backups } | Should -Throw '*installed in the browser profile*'
+        Test-Path -LiteralPath (Join-Path $elsewhere 'manifest.json') | Should -BeTrue
     }
     It 'moves the extension folder away and Undo puts it back' {
         $dir = New-TestExtension 'moved'
@@ -345,6 +397,13 @@ Describe 'Processes, exclusions, accounts and certificates' {
         Test-RemedyAllowed ([pscustomobject]@{ Kind = 'RootCertificate'; Store = 'Machine'; Thumbprint = '12AB' }) | Should -Match 'Invalid certificate'
         Test-RemedyAllowed ([pscustomobject]@{ Kind = 'RootCertificate'; Store = 'Other'; Thumbprint = ('A' * 40) }) | Should -Match 'Unknown certificate store'
         Test-RemedyAllowed ([pscustomobject]@{ Kind = 'RootCertificate'; Store = 'Machine'; Thumbprint = ('A' * 40) }) | Should -BeNullOrEmpty
+    }
+    It 'never removes a root certificate Windows itself is signed with' {
+        $roots = @(Get-WindowsRootThumbprints)
+        $roots.Count | Should -BeGreaterThan 0
+        foreach ($tp in $roots) {
+            Test-RemedyAllowed ([pscustomobject]@{ Kind = 'RootCertificate'; Store = 'Machine'; Thumbprint = $tp.ToLowerInvariant() }) | Should -Match 'Windows itself is signed'
+        }
     }
 }
 

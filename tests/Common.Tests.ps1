@@ -267,3 +267,43 @@ Describe 'Add-Finding' {
         $script:Findings[0].Sha256 | Should -Be (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash
     }
 }
+
+Describe 'Folders only administrators can write' {
+    BeforeDiscovery {
+        $runAsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    BeforeAll {
+        $script:RealProtectedDataDir = $script:ProtectedDataDir
+        $script:ProtectedDataDir = Join-Path $TestDrive 'programdata\CheckBackdoor'
+    }
+    AfterAll { $script:ProtectedDataDir = $script:RealProtectedDataDir }
+    It 'keeps what an administrator scan writes out of the user profile' {
+        $script:RealProtectedDataDir | Should -Be (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'CheckBackdoor')
+    }
+    It 'refuses a scan folder name that could leave the runs folder' {
+        { Initialize-ProtectedRunDir -Name '..\elsewhere' } | Should -Throw '*Invalid name*'
+        { Initialize-ProtectedRunDir -Name 'a\b' } | Should -Throw '*Invalid name*'
+    }
+    It 'creates the folder of a scan with its own permissions' -Skip:(-not $runAsAdmin) {
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $dir = Initialize-ProtectedRunDir -Name 'scan-test-1' -ReaderSid $me
+        $dir | Should -Be (Join-Path $script:ProtectedDataDir 'runs\scan-test-1')
+        $acl = Get-Acl -LiteralPath $dir
+        $acl.AreAccessRulesProtected | Should -BeTrue
+        $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value | Should -Be 'S-1-5-32-544'
+        $sids = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
+        $sids | Should -Not -Contain 'S-1-5-32-545'
+    }
+    It 'refuses a scan folder somebody else prepared' -Skip:(-not $runAsAdmin) {
+        New-Item -ItemType Directory -Path (Join-Path $script:ProtectedDataDir 'runs\scan-test-2') -Force | Out-Null
+        { Initialize-ProtectedRunDir -Name 'scan-test-2' } | Should -Throw '*already exists*'
+    }
+    It 'refuses a protected folder that is a link' -Skip:(-not $runAsAdmin) {
+        $target = Join-Path $TestDrive 'link-target'
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        $link = Join-Path $TestDrive 'link-folder'
+        New-Item -ItemType Junction -Path $link -Target $target | Out-Null
+        { Protect-AdminFolder -Path $link } | Should -Throw '*is a link*'
+    }
+}

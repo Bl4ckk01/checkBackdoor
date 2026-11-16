@@ -17,6 +17,24 @@ When the scan asks for administrator rights (UAC), Windows starts a **new proces
 cannot write to the console of whoever started it. It can, however, write to the same file:
 the reader sees the events of the administrator process right after `scan.elevating`.
 
+### `-ProtectedOutput`: the administrator process writes elsewhere
+
+A file in the user's profile can be turned into a link by any program of that user, and an
+administrator process that appends to it would then write wherever the link points. With
+`-ProtectedOutput` the administrator process therefore writes nothing in `-EventsFile` or
+`-OutputDir`. Its events go to
+
+```
+%ProgramData%\CheckBackdoor\runs\<name of the events file, without extension>\events.jsonl
+```
+
+and the report is written in the same folder, which only administrators can write and the
+user who started the scan can read. The reader follows **both** files: the one it passed
+(events up to `scan.elevating`, or the whole scan if administrator rights were denied) and
+this one. `report` in `scan.completed` then points into that folder: copy the three files
+where you keep reports. Folders older than two days are removed by the next scan. Without
+administrator rights the switch does nothing. The desktop app always uses it.
+
 ## Shape of each line
 
 ```json
@@ -75,8 +93,10 @@ Every scan ends with **exactly one** of these three.
 ## Cancelling a scan
 
 Create a file with the same name as the event file plus `.cancel` (for example
-`scan-1234.jsonl.cancel`). The scan checks for it before every step, deletes it, writes
-`scan.cancelled` and exits with code 3, without producing the report. A file is used instead of
+`scan-1234.jsonl.cancel`). The scan checks for it before every step, writes
+`scan.cancelled` and exits with code 3, without producing the report. Delete the file yourself
+afterwards: an administrator scan only looks at it and never deletes anything in a folder of
+the user (a scan without those rights still removes it). A file is used instead of
 a signal to the process because an app running as a normal user cannot terminate the
 administrator process. A check that already started finishes before stopping: the slowest
 one, on files, can take a couple of minutes. If the process given by the latest `pid` ends

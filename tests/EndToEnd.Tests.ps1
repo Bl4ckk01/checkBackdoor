@@ -60,7 +60,9 @@ Describe 'Cancelling' -Tag 'E2E' {
         $ev = @(Get-Content -LiteralPath $events | ForEach-Object { $_ | ConvertFrom-Json })
         $ev[0].type | Should -Be 'scan.started'
         $ev[-1].type | Should -Be 'scan.cancelled'
-        Test-Path -LiteralPath "$events.cancel" | Should -BeFalse
+        # As administrator the flag is only looked at: the engine deletes nothing in a folder of the user
+        $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        Test-Path -LiteralPath "$events.cancel" | Should -Be $elevated
         Get-ChildItem -LiteralPath $dir -Filter 'scan_*' | Should -BeNullOrEmpty
     }
 }
@@ -153,5 +155,43 @@ Describe 'Full scan' -Tag 'E2E' {
         $data.Meta.ComparedTo | Should -Not -BeNullOrEmpty
         Split-Path -Leaf $data.Meta.ComparedTo | Should -Match '^scan_'
         @($data.Findings | Where-Object { $_.Category -like 'Changes since*' -and $_.Severity -ne 'Info' }) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Scan as administrator with -ProtectedOutput' -Tag 'E2E' {
+    BeforeDiscovery {
+        $runAsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    It 'does nothing without administrator rights: events and report go where asked' -Skip:$runAsAdmin {
+        # Without administrator rights the switch does nothing: events and report go where asked
+        $dir = Join-Path $TestDrive 'plain'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $events = Join-Path $dir 'scan-plain.jsonl'
+        $ErrorActionPreference = 'Continue'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:Main -NoElevate -NoOpen -Quiet -ProtectedOutput -Skip "$script:Skip,Timeline,Persistence,ScheduledTasks" -OutputDir $dir -EventsFile $events 2>&1 | Out-Null
+        $ev = @(Get-Content -LiteralPath $events | ForEach-Object { $_ | ConvertFrom-Json })
+        $ev[-1].type | Should -Be 'scan.completed'
+        Split-Path -Parent $ev[-1].data.report.json | Should -Be $dir
+    }
+    It 'writes events and report only in the protected folder' -Skip:(-not $runAsAdmin) {
+        $dir = Join-Path $TestDrive 'user-side'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $name = "scan-test-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        $events = Join-Path $dir "$name.jsonl"
+        Set-Content -LiteralPath $events -Value '' -NoNewline
+        $ErrorActionPreference = 'Continue'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:Main -NoElevate -NoOpen -Quiet -ProtectedOutput -Skip "$script:Skip,Timeline,Persistence,ScheduledTasks" -OutputDir $dir -EventsFile $events 2>&1 | Out-Null
+        $run = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "CheckBackdoor\runs\$name"
+        try {
+            (Get-Item -LiteralPath $events).Length | Should -Be 0
+            Get-ChildItem -LiteralPath $dir -Filter 'scan_*' | Should -BeNullOrEmpty
+            $ev = @(Get-Content -LiteralPath (Join-Path $run 'events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+            $ev[0].type | Should -Be 'scan.started'
+            $ev[-1].type | Should -Be 'scan.completed'
+            Split-Path -Parent $ev[-1].data.report.json | Should -Be $run
+            $ev[-1].data.report.html | Should -Exist
+            (Get-Acl -LiteralPath $run).AreAccessRulesProtected | Should -BeTrue
+        } finally { Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

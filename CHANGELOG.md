@@ -3,6 +3,25 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Engine and app
 versions are the same.
 
+## Unreleased
+
+### Security
+- **A scan running as administrator no longer writes in the user's folders.** Its events and
+  its report go to `%ProgramData%\CheckBackdoor\runs`, which only administrators can write,
+  and the app copies the report into the user's folder (`-ProtectedOutput`, see
+  `docs\EVENTS.md`). Before, a program of the user could turn the report or events folder
+  into a link and make the scan write, or delete, a file of its choice. The cancel file is
+  only looked at, no longer deleted, by an administrator scan.
+- **Files are held open while they are quarantined or deleted**, so the folder above them
+  cannot be swapped for a link between the check and the action.
+- **Delete** removes a browser extension for good only when it is installed in a browser
+  profile; one loaded from any other folder can only be moved away, which can be undone.
+- **Remove certificate** refuses the root certificates Windows itself is signed with.
+
+### Changed
+- **Fix all** no longer deletes anything: suspicious files and extensions go to quarantine,
+  where they can be restored. Deleting for good is only possible one item at a time.
+
 ## 1.4.0
 
 ### Added

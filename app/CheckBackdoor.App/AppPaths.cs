@@ -42,6 +42,13 @@ public static class AppPaths
     public static string ProtectedBackupDir { get; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "CheckBackdoor", "backup");
 
+    /// <summary>
+    /// Where a scan running as administrator writes its events and its report (one folder per
+    /// scan, see docs\EVENTS.md): the app only reads there, and copies the report to ReportsDir.
+    /// </summary>
+    public static string ProtectedRunsDir { get; } =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "CheckBackdoor", "runs");
+
     /// <summary>Items the user chose to ignore (allowlist by ID).</summary>
     public static string IgnoredFile => Path.Combine(DataDir, "ignored.json");
 
