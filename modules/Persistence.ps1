@@ -211,7 +211,7 @@ function Invoke-CheckPersistence {
             if ($f.Attributes -band [IO.FileAttributes]::Hidden) { $extraScore += 20; $extraReasons += 'The file in the Startup folder is hidden' }
             Register-AutorunEntry -Category $cat -Location $dir -Name $f.Name -Command $cmd -Mitre 'T1547.001' `
                 -ExtraScore $extraScore -ExtraReasons $extraReasons `
-                -Remedy @{ Kind = 'File'; Path = $f.FullName; Admin = -not ($f.FullName -like "$env:USERPROFILE\*") }
+                -Remedy @{ Kind = 'File'; Path = $f.FullName; Sha256 = (Get-FileSha256 $f.FullName); Admin = -not ($f.FullName -like "$env:USERPROFILE\*") }
         }
     }
 

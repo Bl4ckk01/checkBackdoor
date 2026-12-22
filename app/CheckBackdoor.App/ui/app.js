@@ -133,11 +133,13 @@
     show('scan');
     tick();
   }
+  var tickTimer;
   function tick() {
+    clearTimeout(tickTimer);
     if (!app.scan || $('view-scan').hidden) return;
     var s = Math.floor((Date.now() - app.scan.started) / 1000);
     $('elapsed').textContent = 'Elapsed: ' + (s >= 60 ? Math.floor(s / 60) + ' min ' : '') + (s % 60) + ' s';
-    setTimeout(tick, 1000);
+    tickTimer = setTimeout(tick, 1000);
   }
   function setProgress(pct) {
     $('meter-fill').style.width = pct + '%';
@@ -375,6 +377,8 @@
     if (b.dataset.nav) {
       var n = b.dataset.nav;
       if (app.scan && n !== 'home') return toast('Wait for the current scan to finish.', false);
+      // During a scan "Scan" is the scan itself: from the home there would be no way back to it
+      if (app.scan) { show('scan'); return tick(); }
       if (n === 'home') { show('home'); host.send({ type: 'refresh' }); }
       if (n === 'history') { show('history'); host.send({ type: 'history' }); }
       if (n === 'backup') { show('backup'); host.send({ type: 'quarantine' }); }

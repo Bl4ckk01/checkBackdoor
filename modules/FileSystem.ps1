@@ -137,8 +137,9 @@ function Test-SuspiciousFile {
     $sev = ConvertTo-Severity $score
     if ($sev -in 'High', 'Medium') {
         $info = Get-FileInfo $path
+        # The hash ties the action to this very file: if it changes after the scan it is not touched.
         # Quarantine (or delete, if asked) from the app: files outside your own profile need the administrator
-        $remedy = @{ Kind = 'QuarantineFile'; Path = $path; Sha256 = $info.Sha256; Admin = -not ($path -like "$env:USERPROFILE\*") }
+        $remedy = @{ Kind = 'QuarantineFile'; Path = $path; Sha256 = (Get-FileSha256 $path); Admin = -not ($path -like "$env:USERPROFILE\*") }
         Add-Finding -Category $Category -Severity $sev -Title $File.Name -Path $path -Mitre 'T1036 / T1564' -Reasons $why -Remedy $remedy `
             -Evidence "Size $([math]::Round($File.Length / 1KB)) KB; created $($File.CreationTime.ToString('yyyy-MM-dd HH:mm')); modified $($File.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))" `
             -Sha256 $info.Sha256 -Signer $info.Signer `

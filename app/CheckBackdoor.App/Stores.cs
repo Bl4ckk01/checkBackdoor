@@ -155,31 +155,30 @@ public static class BackupStore
     public static JsonArray Quarantine()
     {
         var list = new JsonArray();
-        foreach (var dir in new[] { AppPaths.BackupDir, AppPaths.ProtectedBackupDir }.Where(Directory.Exists))
+        // Both folders together, newest first (the name starts with the date)
+        var all = new[] { AppPaths.BackupDir, AppPaths.ProtectedBackupDir }.Where(Directory.Exists)
+            .SelectMany(d => { try { return new DirectoryInfo(d).GetFiles("*.json"); } catch (Exception) { return Array.Empty<FileInfo>(); } })
+            .OrderByDescending(f => f.Name, StringComparer.Ordinal);
+        foreach (var f in all)
         {
-            FileInfo[] files;
-            try { files = new DirectoryInfo(dir).GetFiles("*.json"); } catch (Exception) { continue; }
-            foreach (var f in files.OrderByDescending(f => f.Name))
+            try
             {
-                try
+                if (JsonNode.Parse(File.ReadAllText(f.FullName)) is not JsonObject b || (string?)b["Schema"] != "checkbackdoor.backup/1") continue;
+                if (b["Undone"]?.GetValue<bool>() == true) continue;
+                var kind = (string?)b["Remedy"]?["Kind"];
+                var moved = kind switch { "File" or "QuarantineFile" => Path.ChangeExtension(f.FullName, ".file"), "BrowserExtension" => Path.ChangeExtension(f.FullName, ".ext"), _ => null };
+                if (moved is null || !(File.Exists(moved) || Directory.Exists(moved))) continue;
+                list.Add(new JsonObject
                 {
-                    if (JsonNode.Parse(File.ReadAllText(f.FullName)) is not JsonObject b || (string?)b["Schema"] != "checkbackdoor.backup/1") continue;
-                    if (b["Undone"]?.GetValue<bool>() == true) continue;
-                    var kind = (string?)b["Remedy"]?["Kind"];
-                    var moved = kind switch { "File" or "QuarantineFile" => Path.ChangeExtension(f.FullName, ".file"), "BrowserExtension" => Path.ChangeExtension(f.FullName, ".ext"), _ => null };
-                    if (moved is null || !(File.Exists(moved) || Directory.Exists(moved))) continue;
-                    list.Add(new JsonObject
-                    {
-                        ["file"] = f.FullName,
-                        ["title"] = (string?)b["Title"],
-                        ["date"] = (string?)b["Date"],
-                        ["kind"] = kind,
-                        ["path"] = (string?)b["Remedy"]?["Path"],
-                        ["folder"] = Directory.Exists(moved),
-                    });
-                }
-                catch (Exception) { }
+                    ["file"] = f.FullName,
+                    ["title"] = (string?)b["Title"],
+                    ["date"] = (string?)b["Date"],
+                    ["kind"] = kind,
+                    ["path"] = (string?)b["Remedy"]?["Path"],
+                    ["folder"] = Directory.Exists(moved),
+                });
             }
+            catch (Exception) { }
         }
         return list;
     }

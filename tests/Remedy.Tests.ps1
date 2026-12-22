@@ -369,11 +369,66 @@ Describe 'Browser extensions' {
         { Invoke-RemedyPurge -BackupFile $done.BackupFile } | Should -Throw '*already put back*'
         Test-Path -LiteralPath (Join-Path $dir '1.0_0\manifest.json') | Should -BeTrue
     }
+    It 'puts an extension back even if the browser removed the folder above it' {
+        $dir = Join-Path (New-TestExtension 'parentgone') 'inner'
+        Move-Item -LiteralPath (Join-Path (Split-Path $dir -Parent) '1.0_0') -Destination $dir
+        $done = Invoke-RemedyDisable -Request (New-ExtRequest $dir) -BackupDir $script:Backups
+        Remove-Item -LiteralPath (Split-Path $dir -Parent) -Recurse -Force
+        Invoke-RemedyUndo -BackupFile $done.BackupFile | Out-Null
+        Test-Path -LiteralPath (Join-Path $dir 'manifest.json') | Should -BeTrue
+    }
+    It 'ends a browser that only runs in the background, with no window' {
+        $script:BackgroundStopped = $false
+        # Until it is ended, one Vivaldi process without a window in this session
+        Mock Get-Process {
+            if (-not $script:BackgroundStopped) { [pscustomobject]@{ Name = 'vivaldi'; SessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId; MainWindowHandle = [IntPtr]::Zero } }
+        } -ParameterFilter { $Name -eq 'vivaldi' }
+        Mock Stop-Process { $script:BackgroundStopped = $true }
+        Mock Wait-Process { }
+        $dir = New-TestExtension 'background'
+        Invoke-RemedyDisable -Request (New-ExtRequest $dir) -BackupDir $script:Backups | Out-Null
+        $script:BackgroundStopped | Should -BeTrue
+        Test-Path -LiteralPath $dir | Should -BeFalse
+    }
+    It 'leaves alone a program that only shares the name of the Yandex browser' {
+        Mock Get-Process {
+            [pscustomobject]@{ Id = 1; Path = 'C:\Program Files\Other app\browser.exe' }
+            [pscustomobject]@{ Id = 2; Path = 'C:\Users\x\AppData\Local\Yandex\YandexBrowser\Application\browser.exe' }
+        } -ParameterFilter { $Name -eq 'browser' }
+        @(Get-BrowserProcess 'browser').Id | Should -Be 2
+    }
     It 'asks to close the browser first' {
         Mock Get-Process { [pscustomobject]@{ Name = 'vivaldi' } } -ParameterFilter { $Name -eq 'vivaldi' }
         $dir = New-TestExtension 'open'
         { Invoke-RemedyDisable -Request (New-ExtRequest $dir) -BackupDir $script:Backups } | Should -Throw '*Close Vivaldi first*'
         Test-Path -LiteralPath $dir | Should -BeTrue
+    }
+}
+
+Describe 'Scheduled task' {
+    BeforeAll {
+        # Real task objects are needed by the -InputObject parameter: built in memory, never registered
+        function New-FakeTask([string]$Path, [string]$Name) {
+            $t = New-ScheduledTask -Action (New-ScheduledTaskAction -Execute 'x.exe')
+            $t | Add-Member -NotePropertyName TaskPath -NotePropertyValue $Path -Force
+            $t | Add-Member -NotePropertyName TaskName -NotePropertyValue $Name -Force
+            return $t
+        }
+        Mock Get-ScheduledTask { @((New-FakeTask '\' 'Updater [x]'), (New-FakeTask '\' 'Updater x'), (New-FakeTask '\Microsoft\Windows\Defrag\' 'ScheduledDefrag')) }
+        Mock Disable-ScheduledTask { }
+        Mock Enable-ScheduledTask { }
+    }
+    It 'disables only the task with exactly that name, [ ] included, and Undo enables it' {
+        $done = Invoke-RemedyDisable -Request (New-Request @{ Kind = 'ScheduledTask'; Path = '\'; Name = 'Updater [x]' }) -BackupDir $script:Backups
+        Should -Invoke Disable-ScheduledTask -Times 1 -Exactly -ParameterFilter { $InputObject.TaskName -eq 'Updater [x]' }
+        Invoke-RemedyUndo -BackupFile $done.BackupFile | Out-Null
+        Should -Invoke Enable-ScheduledTask -Times 1 -Exactly -ParameterFilter { $InputObject.TaskName -eq 'Updater [x]' }
+    }
+    It 'does not reach the Windows tasks through wildcards' {
+        foreach ($p in '\Micro?oft\Windows\*', '*') {
+            { Invoke-RemedyDisable -Request (New-Request @{ Kind = 'ScheduledTask'; Path = $p; Name = '*' }) -BackupDir $script:Backups } | Should -Throw '*no longer exists*'
+        }
+        Should -Invoke Disable-ScheduledTask -Times 0 -Exactly
     }
 }
 

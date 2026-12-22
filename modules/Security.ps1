@@ -1,6 +1,23 @@
 # Weakened defenses (T1562.001): the first thing malware from cracks does is add
 # Defender exclusions or turn it off, so everything else goes unnoticed.
 
+# Name of each kind of exclusion for the action, from the names used by Get-MpPreference and
+# by the registry
+$script:ExclusionTypeOf = @{ Path = 'Path'; Paths = 'Path'; Process = 'Process'; Processes = 'Process'; Extension = 'Extension'; Extensions = 'Extension'; 'IP address' = 'IpAddress'; IpAddresses = 'IpAddress' }
+
+# The same exclusion is read both from Get-MpPreference ("Path") and from the registry
+# ("Paths"): only the first one is kept, or it would be reported, and fixed, twice
+function Select-UniqueExclusion {
+    param([object[]]$Exclusions)
+    $seen = @{}
+    foreach ($e in $Exclusions) {
+        $key = "$($script:ExclusionTypeOf["$($e.Type)"])|$($e.Value)".ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $e
+    }
+}
+
 function Invoke-CheckSecurity {
     $cat = 'Windows defenses'
 
@@ -46,7 +63,7 @@ function Invoke-CheckSecurity {
         foreach ($e in @($pref.ExclusionIpAddress)) { if ($e) { $exclusions += [pscustomobject]@{ Type = 'IP address'; Value = $e } } }
     }
     # Exclusions set through Group Policy live here
-    $typeOf = @{ Path = 'Path'; Paths = 'Path'; Process = 'Process'; Processes = 'Process'; Extension = 'Extension'; Extensions = 'Extension'; 'IP address' = 'IpAddress'; IpAddresses = 'IpAddress' }
+    $typeOf = $script:ExclusionTypeOf
     $byPolicy = @{}
     foreach ($t in 'Paths', 'Processes', 'Extensions', 'IpAddresses') {
         foreach ($base in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions', 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Exclusions') {
@@ -57,7 +74,7 @@ function Invoke-CheckSecurity {
         }
     }
     $hiddenByPerm = $exclusions | Where-Object { $_.Value -match '^N/A' }
-    $exclusions = @($exclusions | Where-Object { $_.Value -notmatch '^N/A' } | Sort-Object Type, Value -Unique)
+    $exclusions = @(Select-UniqueExclusion @($exclusions | Where-Object { $_.Value -notmatch '^N/A' }) | Sort-Object Type, Value)
     if ($hiddenByPerm -or (-not $script:IsAdmin -and -not $exclusions)) {
         Add-Finding -Category $cat -Severity 'Info' -Title 'Defender exclusions cannot be read' `
             -Reasons 'Run the scan as administrator to see the Defender exclusions: it is one of the most important checks.'

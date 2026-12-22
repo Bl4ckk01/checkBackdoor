@@ -132,6 +132,11 @@ function Test-ChromiumProfile {
         # Extension folder and manifest
         $rel = [string]$e['path']
         $dir = if ($rel -and [IO.Path]::IsPathRooted($rel)) { $rel } elseif ($rel) { Join-Path $ProfileDir "Extensions\$rel" } else { $null }
+        # The action removes the whole <profile>\Extensions\<id> folder (all its versions), not
+        # only the "<id>\<version>" one the code runs from: that is the folder a browser itself
+        # installs into, and the only one "Delete" accepts
+        $remedyDir = $dir
+        if ($rel -and -not [IO.Path]::IsPathRooted($rel) -and $rel -match '^([^\\/]+)[\\/][^\\/]+$') { $remedyDir = Join-Path $ProfileDir "Extensions\$($Matches[1])" }
         $manifest = $null
         if ($dir) { $manifest = Read-JsonFile (Join-Path $dir 'manifest.json') }
         if (-not $manifest) { $manifest = $e['manifest'] }
@@ -189,7 +194,7 @@ function Test-ChromiumProfile {
         if ($sev -in 'Info', 'Low') { continue }
         $evidence = "ID $id" + $(if ($version) { " · version $version" }) + " · $locText" + $(if ($installed) { " · installed on $($installed.ToString('yyyy-MM-dd'))" })
         Add-Finding -Category $cat -Severity $sev -Title "$Browser extension: $name" -Detail "Profile $profileName of $User" `
-            -Path $dir -Evidence $evidence -Mitre 'T1176' -Reasons $why -Remedy (New-ExtensionRemedy $dir $Browser $Exe $id) `
+            -Path $dir -Evidence $evidence -Mitre 'T1176' -Reasons $why -Remedy (New-ExtensionRemedy $remedyDir $Browser $Exe $id) `
             -Recommendation "Open $Page in the browser and check the extension (the ID shows up once you turn on developer mode). If you did not install it, remove it; if the Remove button is locked, first delete the policy that forces it (see the other browser findings). Then change the passwords of the sites you were signed in to."
     }
 }

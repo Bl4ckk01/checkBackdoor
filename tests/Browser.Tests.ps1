@@ -41,7 +41,7 @@ BeforeAll {
     Set-Content -LiteralPath (Join-Path $profileDir 'Secure Preferences') -Value $prefs
 
     $script:Findings.Clear(); $script:Inventory.Clear()
-    Test-ChromiumProfile -Browser 'Google Chrome' -Page 'chrome://extensions' -ProfileDir $profileDir -User 'test'
+    Test-ChromiumProfile -Browser 'Google Chrome' -Page 'chrome://extensions' -ProfileDir $profileDir -User 'test' -Exe 'chrome'
     function Get-ExtFinding([string]$Name) { $script:Findings | Where-Object Title -like "*: $Name" }
 }
 
@@ -65,6 +65,15 @@ Describe 'Test-ChromiumProfile' {
         $f = Get-ExtFinding 'Netflix Plus'
         $f.Severity | Should -Be 'High'
         $f.Reasons -join ' ' | Should -Match 'malware'
+    }
+    It 'removes a store extension as its whole <id> folder, the one "Delete" accepts' {
+        $r = (Get-ExtFinding 'Netflix Plus').Remedy
+        $r.Kind | Should -Be 'BrowserExtension'
+        $r.Path | Should -Be (Join-Path $profileDir 'Extensions\flagged')
+        $r.Exe | Should -Be 'chrome'
+    }
+    It 'removes an extension loaded from a folder as that folder' {
+        (Get-ExtFinding 'Local extension').Remedy.Path | Should -Be $unpacked
     }
     It 'does not flag <Name>' -ForEach @(@{ Name = 'Dark Reader' }, @{ Name = 'Coupon Finder' }, @{ Name = 'Translator' }) {
         Get-ExtFinding $Name | Should -BeNullOrEmpty

@@ -17,10 +17,30 @@ versions are the same.
 - **Delete** removes a browser extension for good only when it is installed in a browser
   profile; one loaded from any other folder can only be moved away, which can be undone.
 - **Remove certificate** refuses the root certificates Windows itself is signed with.
+- **Quarantine** and **Delete** really check that the file is still the one that was scanned:
+  the hash was missing from almost every action, so a file changed after the scan was moved
+  or deleted anyway.
+- **Disable** on a scheduled task accepts only the exact task: a report altered to contain
+  wildcards could get past the protection of the Windows tasks.
 
 ### Changed
 - **Fix all** no longer deletes anything: suspicious files and extensions go to quarantine,
   where they can be restored. Deleting for good is only possible one item at a time.
+- The confirmation says that a browser running only in the background will be ended.
+
+### Fixed
+- **Delete** refused every extension installed from a store (Chrome, Edge, Brave...): the
+  action pointed to the version folder of the extension instead of its whole folder. Now
+  the whole extension folder is removed, all versions included.
+- **Remove extension** kept asking to close Edge (or Chrome with "continue running background
+  apps") even with every window closed: a browser running only in the background, with no
+  window, is now ended before removing the extension.
+- Restoring an extension failed when the browser had removed its empty parent folder.
+- The Backup page listed the items moved as administrator after all the others, instead of
+  newest first.
+- Disabling a scheduled task with `[ ]` in its name failed.
+- The same Defender exclusion could be listed twice, and "Fix all" failed on the second one.
+- Clicking **Scan** in the bar during a scan left the progress page with no way back to it.
 
 ## 1.4.0
 

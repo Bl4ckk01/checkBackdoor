@@ -227,21 +227,44 @@ function Test-ExtensionPath {
 }
 
 # The extension is still there and really is one: a .xpi file, or a folder with a
-# manifest.json (Chrome keeps one subfolder per version, each with its manifest)
+# manifest.json (Chrome keeps one subfolder per version, each with its manifest). Then the
+# browser must not be running, or it could put the extension back.
 function Assert-ExtensionPresent {
     param($Remedy)
     $p = "$($Remedy.Path)".TrimEnd('\')
-    if (Get-Process -Name "$($Remedy.Exe)" -ErrorAction SilentlyContinue) {
-        throw "Close $($Remedy.Browser) first (all its windows), then try again: while it is open it could put the extension back."
-    }
     if ($p -match '(?i)\.xpi$') {
         if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw 'The extension is no longer there.' }
-        return
+    } else {
+        if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw 'The extension is no longer there.' }
+        $hasManifest = (Test-Path -LiteralPath (Join-Path $p 'manifest.json') -PathType Leaf) -or
+            [bool](Get-ChildItem -LiteralPath $p -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'manifest.json') -PathType Leaf })
+        if (-not $hasManifest) { throw 'This folder does not look like a browser extension (no manifest.json): it was not touched.' }
     }
-    if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw 'The extension is no longer there.' }
-    $hasManifest = (Test-Path -LiteralPath (Join-Path $p 'manifest.json') -PathType Leaf) -or
-        [bool](Get-ChildItem -LiteralPath $p -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'manifest.json') -PathType Leaf })
-    if (-not $hasManifest) { throw 'This folder does not look like a browser extension (no manifest.json): it was not touched.' }
+    Stop-BackgroundBrowser $Remedy
+}
+
+# The running processes of a browser. Yandex is just "browser.exe", a name other programs use
+# too: those running from another folder are left alone.
+function Get-BrowserProcess {
+    param([string]$Exe)
+    Get-Process -Name $Exe -ErrorAction SilentlyContinue |
+        Where-Object { $Exe -ne 'browser' -or -not $_.Path -or $_.Path -match '(?i)\\Yandex' }
+}
+
+# A browser with an open window must be closed by the user (tabs and unsaved forms are theirs).
+# One that only runs in the background, with no window at all, is ended here: Edge does it by
+# default ("startup boost") and Chrome too with "continue running background apps", so asking
+# to close it would never end. A browser of another Windows session (another user) is not touched.
+function Stop-BackgroundBrowser {
+    param($Remedy)
+    $close = "Close $($Remedy.Browser) first (all its windows), then try again: while it is open it could put the extension back."
+    $procs = @(Get-BrowserProcess $Remedy.Exe)
+    if (-not $procs) { return }
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    if ($procs | Where-Object { $_.SessionId -ne $session -or $_.MainWindowHandle -ne [IntPtr]::Zero }) { throw $close }
+    $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+    $procs | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    if (Get-BrowserProcess $Remedy.Exe) { throw $close }
 }
 
 # True when the file, or one of the folders above it, is a link (junction or symbolic link)
@@ -296,6 +319,16 @@ function Test-ProtectedProgram {
     $av = Get-OwningAntivirus $Path
     if ($av) { return "It belongs to the installed antivirus ($av)." }
     return $null
+}
+
+# The task with exactly this folder and name. Not "Get-ScheduledTask -TaskPath -TaskName":
+# they accept wildcards, so "\Micro?oft\Windows\*" would get past the check on the Windows
+# tasks and disable all of them, and a task with [ ] in its name would not be found.
+function Get-ExactScheduledTask {
+    param([string]$Path, [string]$Name)
+    $t = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq $Path -and $_.TaskName -eq $Name })
+    if ($t.Count -ne 1) { throw "The task '$Path$Name' no longer exists." }
+    return $t[0]
 }
 
 # Thumbprints of the root certificates Windows itself depends on: the roots that the
@@ -505,10 +538,10 @@ function Invoke-RemedyDisable {
             } finally { $fs.Dispose() }
         }
         'ScheduledTask' {
-            $t = Get-ScheduledTask -TaskPath $r.Path -TaskName $r.Name -ErrorAction Stop
+            $t = Get-ExactScheduledTask -Path $r.Path -Name $r.Name
             $backup.Before = [ordered]@{ State = "$($t.State)" }
             Save-Backup $backup $file
-            try { Disable-ScheduledTask -TaskPath $r.Path -TaskName $r.Name -ErrorAction Stop | Out-Null }
+            try { Disable-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null }
             catch { Remove-Item -LiteralPath $file -Force; throw }
         }
         'Service' {
@@ -629,7 +662,7 @@ function Invoke-RemedyUndo {
             }
             'ScheduledTask' {
                 if ("$($r.Path)" -like '\Microsoft\Windows\*' -or -not $r.Name) { throw 'Task not allowed.' }
-                if ("$($b.Before.State)" -ne 'Disabled') { Enable-ScheduledTask -TaskPath $r.Path -TaskName $r.Name -ErrorAction Stop | Out-Null }
+                if ("$($b.Before.State)" -ne 'Disabled') { Enable-ScheduledTask -InputObject (Get-ExactScheduledTask -Path $r.Path -Name $r.Name) -ErrorAction Stop | Out-Null }
             }
             'Service' {
                 if ("$($r.Name)" -notmatch $script:ServiceNamePattern) { throw 'Invalid service name.' }
@@ -644,6 +677,9 @@ function Invoke-RemedyUndo {
                 # What goes back is the folder next to the backup, not a path written in it
                 $moved = [IO.Path]::ChangeExtension($BackupFile, '.ext')
                 if (-not (Test-Path -LiteralPath $moved) -or (Test-ReparsePoint $moved)) { throw 'The extension saved in the backup is no longer there.' }
+                # The browser may have removed the empty folder above it in the meantime
+                $parent = Split-Path -Parent $target
+                if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null }
                 Move-Item -LiteralPath $moved -Destination $target -ErrorAction Stop
                 try { Reset-ItemAcl -Path $target } catch { }
             }

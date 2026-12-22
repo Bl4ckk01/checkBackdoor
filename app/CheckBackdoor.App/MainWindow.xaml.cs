@@ -310,7 +310,7 @@ public partial class MainWindow : Window
                 var admin = remedy["Admin"]?.GetValue<bool>() != false;
                 var ext = (string?)remedy["Kind"] == "BrowserExtension";
                 var text = $"Delete \"{title}\" for good?\n\n" +
-                    (ext ? $"The extension folder will be deleted and cannot be recovered, not even with Undo. Close {(string?)remedy["Browser"]} first.\n\n"
+                    (ext ? $"The extension folder will be deleted and cannot be recovered, not even with Undo. Close {(string?)remedy["Browser"]} first: if it only keeps running in the background, without windows, it will be ended.\n\n"
                          : "The file will be deleted and cannot be recovered, not even with Undo.\n\n") +
                     "CheckBackdoor can be wrong: an item flagged as suspicious may be legitimate (a false positive). " +
                     $"If you are not sure, choose \"{(ext ? "Remove extension" : "Quarantine")}\" instead: it moves it away and can be undone.\n\n" +
@@ -391,7 +391,7 @@ public partial class MainWindow : Window
             "File" => ("Disable", "The file will be moved to the CheckBackdoor backup folder, not deleted.", S("Path"), true),
             "ScheduledTask" => ("Disable", "The scheduled task will be disabled, not deleted.", $"task {S("Path")}{S("Name")}", true),
             "Service" => ("Disable", "The service will be set to Disabled and stopped.", $"service {S("Name")}", true),
-            "BrowserExtension" => ("Remove extension", $"The extension folder will be moved to the CheckBackdoor backup folder: {S("Browser")} will no longer load it. Close {S("Browser")} first.", S("Path"), true),
+            "BrowserExtension" => ("Remove extension", $"The extension folder will be moved to the CheckBackdoor backup folder: {S("Browser")} will no longer load it. Close {S("Browser")} first: if it only keeps running in the background, without windows, it will be ended.", S("Path"), true),
             "QuarantineFile" => ("Quarantine", "The file will be moved to the CheckBackdoor backup folder (quarantine), not deleted.", S("Path"), true),
             "Process" => ("End process", "The process will be ended. Nothing is deleted: if it starts again with Windows, also disable what starts it.", $"process {(int?)remedy["ProcessId"]}: {S("Path")}", false),
             "DefenderExclusion" => ("Remove exclusion", "The exclusion will be removed from Microsoft Defender, which will scan that item again.", $"{S("Type")} exclusion: {S("Value")}", true),
